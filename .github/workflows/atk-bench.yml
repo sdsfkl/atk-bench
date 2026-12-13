@@ -1,0 +1,134 @@
+name: bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "each test seconds"
+        default: "25"
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: deps
+        run: pip install --quiet h2
+      - name: run
+        env:
+          SECS: ${{ github.event.inputs.seconds }}
+          TARGET: "34.92.105.115"
+          SNI: "game.yflnas.cn"
+        run: |
+          python3 - <<'PY'
+          import os, socket, ssl, threading, time, json
+
+          TARGET = os.environ["TARGET"]
+          SNI = os.environ["SNI"]
+          SECS = int(os.environ["SECS"])
+
+          def tls(alpn=None):
+              ctx = ssl.create_default_context()
+              ctx.check_hostname = False
+              ctx.verify_mode = ssl.CERT_NONE
+              if alpn: ctx.set_alpn_protocols(alpn)
+              raw = socket.create_connection((TARGET, 443), timeout=10)
+              return ctx.wrap_socket(raw, server_hostname=SNI)
+
+          def test_baseline():
+              """单次握手 + 单请求，测单发延迟和成功率"""
+              ok = fail = 0; lat = []
+              end = time.time() + SECS
+              while time.time() < end:
+                  t0 = time.time()
+                  try:
+                      s = tls()
+                      s.sendall(b"GET /yfl/v1/launcher/bootstrap HTTP/1.1\r\nHost: " + SNI.encode() + b"\r\nConnection: close\r\n\r\n")
+                      while s.recv(8192): pass
+                      s.close(); ok += 1; lat.append((time.time()-t0)*1000)
+                  except Exception:
+                      fail += 1
+              lat.sort()
+              return {"mode":"baseline","ok":ok,"fail":fail,
+                      "p50": round(lat[len(lat)//2]) if lat else None,
+                      "rps": round(ok/SECS)}
+
+          def test_keepalive(threads=64):
+              """keep-alive 连接池，每连接连发"""
+              ok = [0]; fail = [0]; lock = threading.Lock()
+              stop = time.time() + SECS
+              req = ("GET /yfl/v1/launcher/bootstrap HTTP/1.1\r\nHost: " + SNI +
+                     "\r\nConnection: keep-alive\r\n\r\n").encode()
+              def w():
+                  while time.time() < stop:
+                      try:
+                          s = tls()
+                          s.settimeout(10)
+                          for _ in range(20):
+                              if time.time() >= stop: break
+                              s.sendall(req)
+                              n = 0
+                              while True:
+                                  d = s.recv(4096)
+                                  if not d: break
+                                  n += len(d)
+                                  if n > 4096: break
+                              with lock: ok[0] += 1
+                          s.close()
+                      except Exception:
+                          with lock: fail[0] += 1
+              ts = [threading.Thread(target=w, daemon=True) for _ in range(threads)]
+              for t in ts: t.start()
+              for t in ts: t.join()
+              return {"mode":"keepalive x%d"%threads,"ok":ok[0],"fail":fail[0],"rps":round(ok[0]/SECS)}
+
+          def test_h2(conns=8, streams=100):
+              import h2.config, h2.connection, h2.events
+              total = [0]; errs = [0]; lock = threading.Lock()
+              stop = time.time() + SECS
+              def w():
+                  while time.time() < stop:
+                      try:
+                          sock = tls(["h2"])
+                          if sock.selected_alpn_protocol() != "h2":
+                              sock.close(); return
+                          conn = h2.connection.H2Connection(config=h2.config.H2Configuration(client_side=True))
+                          conn.initiate_connection(); sock.sendall(conn.data_to_send())
+                          sent = 0; sid = 1
+                          for _ in range(streams):
+                              conn.send_headers(sid, [(":method","GET"),(":authority",SNI),
+                                                      (":scheme","https"),
+                                                      (":path","/yfl/v1/launcher/bootstrap")], end_stream=True)
+                              sid += 2; sent += 1
+                          sock.sendall(conn.data_to_send())
+                          got = 0; dl = time.time() + 8
+                          sock.settimeout(3)
+                          while got < sent and time.time() < dl and time.time() < stop:
+                              try: data = sock.recv(65536)
+                              except socket.timeout: continue
+                              except Exception: break
+                              if not data: break
+                              for ev in conn.receive_data(data):
+                                  if isinstance(ev, h2.events.ResponseReceived): got += 1
+                          sock.close()
+                          with lock: total[0] += got
+                      except Exception:
+                          with lock: errs[0] += 1
+              ts = [threading.Thread(target=w, daemon=True) for _ in range(conns)]
+              for t in ts: t.start()
+              for t in ts: t.join()
+              return {"mode":"h2 %dx%d"%(conns,streams),"ok":total[0],"err":errs[0],"rps":round(total[0]/SECS)}
+
+          results = []
+          for fn in (test_baseline, test_keepalive, test_h2):
+              try:
+                  r = fn()
+              except Exception as e:
+                  r = {"mode": fn.__name__, "error": str(e)[:80]}
+              results.append(r)
+              print("RESULT", json.dumps(r), flush=True)
+
+          print("SUMMARY")
+          for r in results:
+              print("  ", r)
+          PY
