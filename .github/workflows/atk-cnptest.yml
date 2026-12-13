@@ -1,0 +1,41 @@
+name: cnproxy-test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  t:
+    runs-on: ubuntu-latest
+    timeout-minutes: 6
+    steps:
+      - name: run
+        run: |
+          python3 - <<'PY'
+          import socket, base64
+
+          AUTH = base64.b64encode(b"t19716418613790:1uxglgk9").decode()
+          PX = ("u493.kdltps.com", 15818)
+
+          def test(name, host, port=443):
+              try:
+                  s = socket.create_connection(PX, timeout=12)
+                  s.sendall(("CONNECT %s:%d HTTP/1.1\r\nHost: %s:%d\r\n"
+                             "Proxy-Authorization: Basic %s\r\n\r\n"
+                             % (host, port, host, port, AUTH)).encode())
+                  b = b""
+                  while b"\r\n\r\n" not in b:
+                      d = s.recv(1)
+                      if not d:
+                          break
+                      b += d
+                  line = b.split(b"\r\n")[0].decode("latin-1")
+                  print("%-28s -> %s" % (name, line[:60]), flush=True)
+                  s.close()
+              except Exception as e:
+                  print("%-28s -> FAIL %s" % (name, str(e)[:50]), flush=True)
+
+          print("== 从 GitHub（美国）用国内隧道代理测试 ==", flush=True)
+          test("百度", "www.baidu.com")
+          test("目标 34.92.105.115", "34.92.105.115")
+          test("目标 IP 的 80 端口", "34.92.105.115", 80)
+          PY
