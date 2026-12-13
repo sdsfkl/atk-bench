@@ -1,0 +1,103 @@
+name: bench2
+
+on:
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "each test seconds"
+        default: "20"
+
+jobs:
+  b2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: run
+        env:
+          SECS: ${{ github.event.inputs.seconds }}
+        run: |
+          python3 - <<'PY'
+          import os, socket, ssl, time, json, threading
+
+          TARGET = "34.92.105.115"
+          SNI = "game.yflnas.cn"
+          SECS = int(os.environ["SECS"])
+          PATH = "/yfl/v1/launcher/bootstrap"
+
+          def tls():
+              ctx = ssl.create_default_context()
+              ctx.check_hostname = False
+              ctx.verify_mode = ssl.CERT_NONE
+              raw = socket.create_connection((TARGET, 443), timeout=10)
+              return ctx.wrap_socket(raw, server_hostname=SNI)
+
+          def keepalive(conns, per_conn):
+              """少量连接，每连接顺序发 N 个请求（keep-alive）"""
+              ok=[0]; fail=[0]; lock=threading.Lock()
+              stop = time.time()+SECS
+              req = ("GET "+PATH+" HTTP/1.1\r\nHost: "+SNI+"\r\nConnection: keep-alive\r\n\r\n").encode()
+              def w():
+                  while time.time() < stop:
+                      try:
+                          s = tls(); s.settimeout(12)
+                          for _ in range(per_conn):
+                              if time.time() >= stop: break
+                              s.sendall(req)
+                              n=0
+                              while True:
+                                  d=s.recv(4096)
+                                  if not d: break
+                                  n+=len(d)
+                                  if n>2048: break
+                              with lock: ok[0]+=1
+                          s.close()
+                      except Exception:
+                          with lock: fail[0]+=1
+                          time.sleep(0.2)
+              ts=[threading.Thread(target=w,daemon=True) for _ in range(conns)]
+              for t in ts: t.start()
+              for t in ts: t.join()
+              return {"mode":"ka %dx%d"%(conns,per_conn),"ok":ok[0],"fail":fail[0],"rps":round(ok[0]/SECS)}
+
+          def pipeline(conns, batch):
+              """单连接流水线：一次发 batch 个请求，再一起读"""
+              ok=[0]; fail=[0]; lock=threading.Lock()
+              stop = time.time()+SECS
+              one = ("GET "+PATH+" HTTP/1.1\r\nHost: "+SNI+"\r\nConnection: keep-alive\r\n\r\n").encode()
+              blob = one*batch
+              def w():
+                  while time.time() < stop:
+                      try:
+                          s = tls(); s.settimeout(15)
+                          s.sendall(blob)
+                          n=0
+                          while True:
+                              d=s.recv(65536)
+                              if not d: break
+                              n+=len(d)
+                              if n>200000: break
+                          s.close()
+                          with lock: ok[0]+=batch
+                      except Exception:
+                          with lock: fail[0]+=1
+                          time.sleep(0.2)
+              ts=[threading.Thread(target=w,daemon=True) for _ in range(conns)]
+              for t in ts: t.start()
+              for t in ts: t.join()
+              return {"mode":"pipe %dx%d"%(conns,batch),"ok":ok[0],"fail":fail[0],"rps":round(ok[0]/SECS)}
+
+          tests = [
+              ("ka 1x50",  lambda: keepalive(1, 50)),
+              ("ka 4x20",  lambda: keepalive(4, 20)),
+              ("ka 16x10", lambda: keepalive(16, 10)),
+              ("pipe 1x50", lambda: pipeline(1, 50)),
+              ("pipe 4x30", lambda: pipeline(4, 30)),
+          ]
+          out=[]
+          for name, fn in tests:
+              try: r = fn()
+              except Exception as e: r = {"mode":name,"error":str(e)[:60]}
+              out.append(r); print("RESULT", json.dumps(r), flush=True)
+          print("SUMMARY")
+          for r in out: print("  ", r)
+          PY
